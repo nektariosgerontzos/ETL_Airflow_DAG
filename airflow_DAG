@@ -1,0 +1,99 @@
+from datetime import datetime, timedelta
+from airflow import DAG
+from airflow.providers.postgres.hooks.postgres import PostgresHook
+from airflow.operators.python import PythonOperator
+import pandas as pd
+
+
+
+def extract_data(**context):
+    """Extract data from the source database."""
+    src_hook = PostgresHook(postgres_conn_id="source_db")
+    sql = "SELECT * FROM orders;"
+    df = src_hook.get_pandas_df(sql)
+    context["ti"].xcom_push(key="raw_data", value=df.to_json())
+    print(f"Extracted {len(df)} rows")
+    
+
+def transform_data(**context):
+    """Cleanse and transform data."""
+    import json
+    raw_json = context["ti"].xcom_pull(key="raw_data", task_ids="extract_data")
+    df = pd.read_json(raw_json)
+
+    # Example data cleansing:
+    df.drop_duplicates(inplace=True)
+    df.dropna(subset=["order_id", "customer_id", "amount"], inplace=True)
+    df["order_date"] = pd.to_datetime(df["order_date"])
+
+    # Example: create dimensions and fact tables
+    dim_customers = df[["customer_id", "customer_name", "country"]].drop_duplicates()
+    dim_products = df[["product_id", "product_name", "category"]].drop_duplicates()
+    fact_orders = df[["order_id", "customer_id", "product_id", "amount", "order_date"]]
+
+    context["ti"].xcom_push(key="dim_customers", value=dim_customers.to_json())
+    context["ti"].xcom_push(key="dim_products", value=dim_products.to_json())
+    context["ti"].xcom_push(key="fact_orders", value=fact_orders.to_json())
+    print("Transformation complete.")
+
+
+def load_to_star_schema(**context):
+    """Load data into the star schema."""
+    dest_hook = PostgresHook(postgres_conn_id="data_warehouse")
+
+    # Pull transformed data
+    dim_customers = pd.read_json(context["ti"].xcom_pull(key="dim_customers", task_ids="transform_data"))
+    dim_products = pd.read_json(context["ti"].xcom_pull(key="dim_products", task_ids="transform_data"))
+    fact_orders = pd.read_json(context["ti"].xcom_pull(key="fact_orders", task_ids="transform_data"))
+
+    # Load into star schema tables
+    for name, df in [
+        ("dim_customers", dim_customers),
+        ("dim_products", dim_products),
+        ("fact_orders", fact_orders),
+    ]:
+        dest_hook.insert_rows(
+            table=name,
+            rows=df.values.tolist(),
+            target_fields=list(df.columns),
+            replace=True
+        )
+        print(f"Loaded {len(df)} rows into {name}.")
+
+
+default_args = {
+    "owner": "airflow",
+    "depends_on_past": False,
+    "retries": 1,
+    "retry_delay": timedelta(minutes=5),
+}
+
+with DAG(
+    dag_id="etl_star_schema",
+    default_args=default_args,
+    description="ETL pipeline example for demonstration purposes",
+    schedule_interval="@daily",
+    start_date=datetime(2024, 10, 10),
+    catchup=False,
+    tags=["Nektarios' DAG"],
+) as dag:
+
+    t1 = PythonOperator(
+        task_id="extract_data",
+        python_callable=extract_data,
+        provide_context=True,
+    )
+
+    t2 = PythonOperator(
+        task_id="transform_data",
+        python_callable=transform_data,
+        provide_context=True,
+    )
+
+    t3 = PythonOperator(
+        task_id="load_to_star_schema",
+        python_callable=load_to_star_schema,
+        provide_context=True,
+    )
+
+    t1 >> t2 >> t3
